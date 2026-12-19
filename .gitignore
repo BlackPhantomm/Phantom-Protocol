@@ -1,0 +1,11 @@
+# Server data written by Phantom Protocol at runtime.
+# Contains banlist, watchlist, flags, player identities.
+store.json
+**/store.json
+
+# Packaged downloads
+*.zip
+
+# OS junk
+.DS_Store
+Thumbs.db

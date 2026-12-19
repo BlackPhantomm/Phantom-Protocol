@@ -1,0 +1,182 @@
+# Phantom Protocol
+
+Created by BlckPhantom
+
+Server-side flags, evidence, and staff alerts for FasterMP
+servers. It watches what the server can actually see:
+impossible travel, event flooding, banned and watched
+players joining, and flags your other scripts report.
+Every flag is saved as evidence with a score. Staff decide
+what happens. Nothing auto-bans, ever.
+
+Free (MIT). Server only, no client script.
+
+## Honest limits
+
+Read this before you install it.
+
+- This is not a cheat detector. It cannot see aimbot,
+  ESP/wallhack, overlays, menus, or client memory. No
+  FasterMP resource can.
+- The server cannot read player health, so there is no
+  godmode check here. FasterMP has its own built-in
+  godmode anticheat. Use that.
+- Position, weapon, and death are claims from the player's
+  game. Travel checks catch implausible claims, like a
+  teleport across the map. A careful cheater who moves
+  claims slowly can stay under the thresholds.
+- Thresholds are starting guesses. Run log mode first,
+  look at real flags on your server, then tune.
+- Identity is the player's key or Fluxer account. A banned
+  player who comes back on a new key or account is a new
+  identity here. Player keys are never printed, sent to
+  clients, or put in webhooks. Evidence shows a short
+  hash and the last 4 characters only.
+
+## How it works
+
+- Each check has a mode in config: `off`, `log`, `alert`,
+  or `kick`. Default is log. Kick mode only kicks once a
+  player's score reaches `kick_at`. It never bans.
+- Flags add score weight. Score decays over time, and one
+  check can only add `cap_per_check` in total, so one kind
+  of flag alone can't max a player out.
+- Impossible travel: positions are polled every second.
+  On foot and driving have different speed limits, with
+  slack and a ping allowance. Passengers, zone changes,
+  join/respawn grace, admin movement, and script teleports
+  reported through `expect_teleport` are ignored.
+- Banlist and watchlist are checked at the join gate
+  (`player_connecting`), with a join-and-kick fallback.
+  Watched players alert staff when they join.
+- Event flooding: limits you set in config use the
+  platform `net.limit`. Dropped events count as a weak
+  flag, cooled down so one burst is one flag.
+- Alerts go to online staff and, if set up, a Discord or
+  Fluxer webhook. Webhooks are throttled per player.
+
+## Install
+
+1. Copy the `phantomprotocol` folder into your server's
+   `resources/`.
+2. In the server console: `refresh`, then
+   `start phantomprotocol`.
+3. Tune `phantomprotocol/config.luau`, then
+   `restart phantomprotocol`.
+4. Leave every check on `log` until you have seen real
+   flags on your server and tuned the thresholds.
+
+Webhook setup: put your webhook url in config, set
+`webhook_destination`, and allow the host in server.toml
+or FasterMP refuses the request:
+
+```toml
+[network]
+allow = ["discord.com", "fluxer.gg"]
+```
+
+Restart the server after changing server.toml. Keep
+webhook urls and store.json private. Never commit them.
+
+## Commands (admin)
+
+- `/protocol flags <player>` - score and recent flags.
+- `/protocol score <player>` - current score.
+- `/protocol recent [count]` - newest flags, everyone.
+- `/protocol watch <player> [reason]` - alert on join.
+- `/protocol unwatch <player>`
+- `/protocol watchlist`
+- `/protocol ban <player> [days] [reason]` - staff ban.
+  No days means permanent. Works on offline players by
+  name or hash from the lists.
+- `/protocol unban <player or hash>`
+- `/protocol bans`
+- `/protocol clear <player>` - clear score and flags.
+  This is the appeal path.
+- `/protocolhelp`
+
+## For other scripts
+
+```lua
+-- Report something suspicious your script caught.
+call("phantomprotocol", "flag", player_id, "reported",
+    "tried to sell from across the map", 10)
+
+-- Or emit, no call needed:
+emit("phantom:flag", player_id, "reported", "detail", 10)
+
+-- Before your script teleports a player:
+call("phantomprotocol", "expect_teleport", player_id, 10)
+
+-- Rate limit a sensitive handler (3 buys per 10 seconds):
+if not call("phantomprotocol", "allow", player_id,
+    "shop:buy", 3, 10) then return end
+
+-- Read a score, or set a platform event limit:
+local score = call("phantomprotocol", "score", player_id)
+call("phantomprotocol", "limit_event", "shop:buy", 3, 10000)
+```
+
+Phantom Protocol emits `phantomprotocol:flagged` to other
+server resources with a summary (id, name, check, detail,
+score, hash). No player key in it.
+
+## Secure your events checklist
+
+Event abuse is how RP economies die. A modified client
+can send any event with any values. In every handler:
+
+- Use the sender id the server gives you, never an id
+  the client sends.
+- Prices, rewards, and amounts come from server tables,
+  never from client arguments.
+- Check distance, job/state, and ownership on the server
+  before paying out or giving items.
+- Clamp types and ranges. Reject anything unexpected.
+- Cooldown every sensitive action per player
+  (`allow` above, or `net.limit`).
+- Never put secrets in client scripts. Event names are
+  not secret either.
+- Report failed checks with `flag` so staff see patterns.
+
+## Tester checklist
+
+Run log mode. These should NOT flag:
+
+- Joining, respawning, dying, changing zone.
+- Riding as a passenger, fast driving, falling.
+- Admin movement with exempt_admins on.
+- A script teleport after expect_teleport.
+- Normal event use under your limits.
+
+These SHOULD flag once, with evidence:
+
+- Teleporting across the map on foot.
+- Flooding a limited event.
+- A watched player joining (staff alert).
+- A banned player joining (refused at the gate).
+
+False positive report: what you were doing, in a car or
+on foot, driver or passenger, ping, zone, the exact flag
+line from /protocol flags, and your config thresholds.
+
+## Runner notes
+
+Runs on FasterMP regardless of runner (Vodka, LarpCity, or
+another one). Server only, so the runner doesn't matter.
+If something looks off, report your runner and version.
+Created by BlckPhantom
+
+## Testing
+
+Syntax-checked, mock-tested (travel, scoring, ban gate,
+event flood, commands), and loaded clean on a real
+private FasterMP build 196 server (banner, console
+commands, restart). Real travel flags, the join gate with
+a real player, and webhook delivery still need one human
+tester in game. If anything errors, screenshot the
+console or F9 and send it to BlckPhantom.
+
+## License
+
+MIT. Copyright 2026 Zach Insco.

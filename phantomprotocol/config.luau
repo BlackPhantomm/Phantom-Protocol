@@ -1,0 +1,84 @@
+-- Phantom Protocol configuration. Edit, then
+-- `restart phantomprotocol` in the server console.
+-- Server only. Never put this file in a client script.
+-- Created by BlckPhantom
+Config = {
+    -- Turn the whole thing on or off.
+    enabled = true,
+
+    -- What each check does when it flags a player:
+    -- "off"   = check does nothing
+    -- "log"   = save evidence, print to console (default)
+    -- "alert" = log + tell online staff + webhook
+    -- "kick"  = alert + kick, but only once the player's
+    --           score reaches kick_at_score below.
+    -- Nothing here ever auto-bans. Bans are staff only,
+    -- with /protocol ban.
+    checks = {
+        travel = "log",        -- impossible travel
+        event_flood = "log",   -- net.limit drops
+        reported = "log",      -- flags other scripts report
+        watchlist = "alert",   -- watched player joins
+        banlist = "kick",      -- banned player tries to join
+    },
+
+    -- Score: flags add weight, score fades over time.
+    -- One check can only add cap_per_check in total, so
+    -- one kind of flag on its own can't max a player out.
+    score = {
+        alert_at = 50,         -- webhook/staff alert at this score
+        kick_at = 100,         -- kick mode kicks at this score
+        decay_per_hour = 10,   -- score points lost per hour
+        cap_per_check = 30,    -- most one check can add
+    },
+    -- How much each kind of flag adds before the cap.
+    weights = {
+        travel = 20,
+        event_flood = 10,
+        reported = 10,
+        watchlist = 0,
+    },
+
+    -- Impossible travel. These speeds are starting guesses
+    -- for tester calibration, not tuned values. Run log
+    -- mode on a busy server first and tune from real flags.
+    poll_ms = 1000,            -- how often positions are checked
+    travel = {
+        foot_mps = 15,         -- fastest on foot, metres/second
+        driver_mps = 90,       -- fastest driving
+        slack_m = 50,          -- extra metres allowed every check
+        min_flag_m = 120,      -- never flag a jump shorter than this
+        flag_cooldown_s = 10,  -- seconds between travel flags
+    },
+    -- Seconds travel checks stay quiet after these moments.
+    grace = {
+        join_s = 15,
+        respawn_s = 10,
+        zone_s = 10,
+    },
+    -- Admins never get travel flags.
+    exempt_admins = true,
+
+    -- Webhook alerts. Leave urls empty for none.
+    -- The server owner must also allow the host in
+    -- server.toml, or FasterMP refuses the request:
+    --   [network]
+    --   allow = ["discord.com", "fluxer.gg"]
+    -- See the README. Webhooks never contain player keys.
+    webhook_destination = "none", -- none | discord | fluxer | both
+    discord_webhook = "",
+    fluxer_webhook = "",
+    -- Most one webhook per player in this many seconds.
+    webhook_cooldown_s = 300,
+
+    -- Event rate limits applied at start, using the
+    -- platform net.limit. Add your own sensitive events:
+    -- { name = "shop:buy", count = 3, ms = 10000 },
+    event_limits = {
+    },
+
+    -- Evidence kept per player. Old flags drop off.
+    max_flags_per_player = 200,
+    -- Reason shown when kick mode or the banlist kicks.
+    kick_message = "Kicked by Phantom Protocol. Created by BlckPhantom",
+}
