@@ -148,6 +148,10 @@ commit them.
 
 ## For other scripts
 
+These work only while Phantom Protocol is running. When it
+is not, `call` gives back `nil` and a reason, so test for
+`== false` as below and your own script keeps working.
+
 ```lua
 -- Report something suspicious your script caught.
 call("phantomprotocol", "flag", player_id, "reported",
@@ -160,17 +164,52 @@ emit("phantom:flag", player_id, "reported", "detail", 10)
 call("phantomprotocol", "expect_teleport", player_id, 10)
 
 -- Rate limit a sensitive handler (3 buys per 10 seconds):
-if not call("phantomprotocol", "allow", player_id,
-    "shop:buy", 3, 10) then return end
+if call("phantomprotocol", "allow", player_id,
+    "shop:buy", 3, 10) == false then return end
 
 -- Read a score, or set a platform event limit:
 local score = call("phantomprotocol", "score", player_id)
 call("phantomprotocol", "limit_event", "shop:buy", 3, 10000)
+
+-- Is this player on the watchlist?
+local watched = call("phantomprotocol", "is_watched", player_id)
 ```
 
+What each one does:
+
+- `flag(id, label, detail, weight?)` returns `true`, or
+  `false` and a reason. It always counts as the `reported`
+  check, so it follows `checks.reported` and the score rules
+  in config. `label` is shown in front of the detail
+  (`shop: bought too fast`); a script can't raise a flag
+  under `travel`, `banlist` or any other check. `weight` is
+  optional (the config weight when left out), never below 0
+  and never more than `cap_per_check`. One flag per player
+  and label every 5 seconds. `emit("phantom:flag", ...)` and
+  `emit("phantomprotocol:report", ...)` do the same.
+- `allow(id, name, count, seconds)` is a token bucket: up to
+  `count` uses at once, refilled evenly over `seconds`. It
+  returns `true` to go ahead and `false` over the limit,
+  and that refusal is an `event_flood` flag (at most one a
+  minute per player and name). A wrong call (bad numbers, an
+  offline player) is let through, never blocked.
+- `score(id)` is the player's current score, whole number, 0
+  for nobody.
+- `limit_event(name, count, ms)` sets a platform `net.limit`
+  on a net event: each player at most `count` times (1 to
+  1000) in `ms` milliseconds. Over it, the event is dropped
+  before any script hears it and is flagged as
+  `event_flood`. It returns `true`, or `false` and why. The
+  limit lasts until Phantom Protocol restarts, so call it
+  when your own script starts. Limits you always want go in
+  `event_limits` in config instead.
+- `is_watched(id)` is `true` for an online player on the
+  watchlist.
+
 Phantom Protocol emits `phantomprotocol:flagged` to other
-server resources with a summary (id, name, check, detail,
-score, hash). No player key in it.
+server resources for every flag, with one table: `id`,
+`name`, `check`, `detail`, `score` and `hash` (the short
+hash, left out for a guest). No player key in it.
 
 ## Secure your events checklist
 

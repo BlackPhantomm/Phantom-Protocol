@@ -4,8 +4,8 @@
 -- Nothing here auto-bans. Bans are staff decisions.
 --
 -- Early build. The checks land piece by piece:
--- join gate, impossible travel with the score, webhook alerts (this
--- piece), and the rest of the event protection API for other scripts.
+-- join gate, impossible travel with the score, webhook alerts, and
+-- the event protection API for other scripts (this piece).
 -- Player keys are never printed, sent to clients, or put
 -- in webhooks. Staff see a short hash and the last 4 characters.
 
@@ -554,6 +554,28 @@ local function check_webhooks()
     end
 end
 
+-- Tells the other server resources about a flag. They hear
+-- "phantomprotocol:flagged" with a summary: id, name, check, detail, score
+-- and the short hash. Never a key.
+local publish_said = false
+local function publish(id, name, h, check, detail, total)
+    if not emit then
+        return
+    end
+    local ok, err = pcall(emit, "phantomprotocol:flagged", {
+        id = id,
+        name = clean(name, 32),
+        check = check,
+        detail = clean(detail, 160),
+        score = round(total),
+        hash = h,
+    })
+    if not ok and not publish_said then
+        publish_said = true
+        print("[phantomprotocol] could not emit phantomprotocol:flagged: " .. clean(tostring(err), 120))
+    end
+end
+
 -- Score ------------------------------------------------------------------------
 -- Each kind of flag adds its weight to its own part of a player's score.
 -- No part grows past cap_per_check, and the whole score fades by
@@ -634,7 +656,7 @@ end
 -- One flag: evidence, score, and what the check's mode does with it.
 -- log = evidence only. alert = also tells staff once the score reaches
 -- alert_at. kick = also kicks at kick_at. Nothing here bans.
-local function add_flag(id, name, h, l4, check, detail)
+local function add_flag(id, name, h, l4, check, detail, weight)
     local mode = checks[check] or "log"
     if mode == "off" then
         return
@@ -649,11 +671,12 @@ local function add_flag(id, name, h, l4, check, detail)
     s.name = clean(name, 32)
     s.l4 = l4
     decay(s)
-    local weight = num(cfg.weights and cfg.weights[check], 0)
+    weight = weight or num(cfg.weights and cfg.weights[check], 0)
     s.parts[check] = math.min(cap, (s.parts[check] or 0) + weight)
     local total = total_of(s)
     note(check, name, h, l4, string.format("%s [score %d]", detail, round(total)), true, total)
     save_scores()
+    publish(id, name, h, check, detail, total)
     if mode == "log" then
         return
     end
@@ -705,6 +728,265 @@ local function warn_thresholds()
     end
 end
 
+-- Event protection ---------------------------------------------------------------
+-- Other scripts reach this through call("phantomprotocol", name, ...):
+-- flag, allow, score, limit_event, is_watched (expect_teleport is with the
+-- travel check). A server script can also emit "phantom:flag" or
+-- "phantomprotocol:report". A flag from a script is always the "reported"
+-- check, so a script can't raise one under travel, the ban list or any
+-- other check it doesn't own. Net events a player sends too fast are
+-- dropped by the platform (net.limit) and net_limited turns that into an
+-- event_flood flag. Nothing here bans or kicks on its own.
+
+local REPORT_COOLDOWN = 5     -- seconds between flags from scripts, per player and label
+local FLOOD_COOLDOWN = 60     -- seconds between event_flood flags, per player and event
+local BUCKET_NAMES_MAX = 32   -- allow() names kept per player
+local NAME_MAX = 64
+
+-- Returns a function: true when `key` was not seen in the last `secs`
+-- seconds (and marks it seen now), false inside the cooldown.
+local function new_cooldown(secs)
+    local seen, count = {}, 0
+    return function(key)
+        local t = now()
+        if seen[key] and t - seen[key] < secs then
+            return false
+        end
+        if count > 2000 then
+            seen, count = {}, 0
+        end
+        if not seen[key] then
+            count = count + 1
+        end
+        seen[key] = t
+        return true
+    end
+end
+local report_ok = new_cooldown(REPORT_COOLDOWN)
+local flood_ok = new_cooldown(FLOOD_COOLDOWN)
+
+local buckets = {}            -- [player id] = { names = { [name] = bucket }, n = count }
+local said = {}               -- lines already printed once
+
+local function say_once(text)
+    if not said[text] then
+        said[text] = true
+        print("[phantomprotocol] " .. text)
+    end
+end
+
+-- The online player behind an id: record, ids, short hash, last 4.
+local function who_is(id)
+    if type(id) ~= "number" then
+        return nil
+    end
+    local p = player(id)
+    if type(p) ~= "table" then
+        return nil
+    end
+    local ids = identity(p)
+    local h, l4 = tag(ids)
+    return p, ids, h, l4
+end
+
+-- A flag from another script. `label` says what it caught; weight is
+-- optional and never more than cap_per_check.
+local function report(id, label, detail, weight)
+    if cfg.enabled == false then
+        return false, "Phantom Protocol is disabled"
+    end
+    if (checks.reported or "log") == "off" then
+        return false, "the reported check is off in config.luau"
+    end
+    local p, _, h, l4 = who_is(id)
+    if not p then
+        return false, "no such player online"
+    end
+    label = clean(label, 24)
+    detail = clean(detail, 120)
+    local key = h or ("guest:" .. id)
+    if not report_ok(key .. "|" .. label) then
+        return false, "too fast: one flag per player and label every " .. REPORT_COOLDOWN .. " seconds"
+    end
+    local text = detail
+    if label ~= "" and label ~= "reported" then
+        text = detail ~= "" and (label .. ": " .. detail) or label
+    end
+    if text == "" then
+        text = "reported by a script"
+    end
+    local w = tonumber(weight)
+    if w == nil or w ~= w then
+        w = nil
+    else
+        local _, _, cap = limits()
+        w = math.min(cap, math.max(0, w))
+    end
+    add_flag(p.id, p.name, h, l4, "reported", text, w)
+    return true
+end
+
+-- Token bucket: `count` uses at once, refilled evenly over `seconds`.
+-- true = go ahead, false = over the limit (and an event_flood flag, at most
+-- once a minute per player and name). A wrong call is let through, since
+-- a mistake here must not stop a shop from working.
+local function allow(id, name, count, seconds)
+    if cfg.enabled == false then
+        return true
+    end
+    count, seconds = tonumber(count), tonumber(seconds)
+    if type(id) ~= "number" or type(name) ~= "string" or name == "" or #name > NAME_MAX
+        or count == nil or seconds == nil or count ~= count or seconds ~= seconds
+        or count < 1 or count > 1000 or seconds <= 0 or seconds > 3600 then
+        say_once("allow() needs (player id, name, count 1 to 1000, seconds above 0 up to 3600). Letting it through.")
+        return true
+    end
+    count = math.floor(count)
+    local mine = buckets[id]
+    if not mine then
+        if type(player(id)) ~= "table" then
+            return true
+        end
+        mine = { names = {}, n = 0 }
+        buckets[id] = mine
+    end
+    local t = now()
+    local b = mine.names[name]
+    if not b then
+        if mine.n >= BUCKET_NAMES_MAX then
+            say_once("allow() is tracking " .. BUCKET_NAMES_MAX .. " names for a player already. Letting new ones through.")
+            return true
+        end
+        b = { tokens = count, t = t }
+        mine.names[name] = b
+        mine.n = mine.n + 1
+    end
+    b.tokens = math.min(count, b.tokens + (t - b.t) * count / seconds)
+    b.t = t
+    if b.tokens >= 1 then
+        b.tokens = b.tokens - 1
+        return true
+    end
+    local p, _, h, l4 = who_is(id)
+    if p then
+        if flood_ok((h or ("guest:" .. id)) .. "|" .. name) then
+            add_flag(p.id, p.name, h, l4, "event_flood",
+                string.format("%s refused: over %g in %g s", clean(name, 40), count, seconds))
+        end
+    end
+    return false
+end
+
+local function score_of(id)
+    local p, _, h = who_is(id)
+    if not p then
+        return 0
+    end
+    return round(current_score(h or ("guest:" .. id)))
+end
+
+-- Sets a platform limit on one net event: each player at most `count`
+-- times in `ms` milliseconds. They last until Phantom Protocol restarts,
+-- so call it again when your own script starts.
+local function limit_event(name, count, ms)
+    if type(name) ~= "string" or name == "" or #name > 128 then
+        return false, "name must be a net event name"
+    end
+    if type(count) ~= "number" or type(ms) ~= "number" then
+        return false, "count and ms must be numbers"
+    end
+    if not (net and net.limit) then
+        return false, "this server has no net.limit"
+    end
+    local ok, err = pcall(net.limit, name, count, ms)
+    if not ok then
+        return false, clean(tostring(err), 120)
+    end
+    return true
+end
+
+local function is_watched(id)
+    local p, ids = who_is(id)
+    if not p or #ids == 0 then
+        return false
+    end
+    return find_entry(watch, ids) ~= nil
+end
+
+-- What other resources may call. A mistake inside never reaches them as a
+-- crash: they get nil and a reason (allow gets true, as above).
+local function guarded(name, fn, on_error)
+    provide(name, function(...)
+        local ok, a, b = pcall(fn, ...)
+        if not ok then
+            print("[phantomprotocol] " .. name .. " error: " .. clean(tostring(a), 160))
+            return on_error, "error inside phantomprotocol"
+        end
+        return a, b
+    end)
+end
+guarded("flag", report, false)
+guarded("allow", allow, true)
+guarded("score", score_of, 0)
+guarded("limit_event", limit_event, false)
+guarded("is_watched", is_watched, false)
+
+local function reported_by_event(id, label, detail, weight)
+    local ok, err = pcall(report, id, label, detail, weight)
+    if not ok then
+        print("[phantomprotocol] flag event error: " .. clean(tostring(err), 160))
+    end
+end
+on("phantom:flag", reported_by_event)
+on("phantomprotocol:report", reported_by_event)
+
+on("net_limited", function(id, name)
+    if cfg.enabled == false then
+        return
+    end
+    local ok, err = pcall(function()
+        local p, _, h, l4 = who_is(id)
+        if not p then
+            return
+        end
+        name = clean(name, 40)
+        if flood_ok((h or ("guest:" .. id)) .. "|" .. name) then
+            add_flag(p.id, p.name, h, l4, "event_flood", name .. " sent too fast and was dropped")
+        end
+    end)
+    if not ok then
+        print("[phantomprotocol] net_limited error: " .. clean(tostring(err), 160))
+    end
+end)
+
+-- The limits from event_limits in config, set once at start.
+local function apply_event_limits()
+    local list = cfg.event_limits
+    if type(list) ~= "table" or #list == 0 then
+        return
+    end
+    if not (net and net.limit) then
+        print("[phantomprotocol] note: event_limits are set but this server has no net.limit. None applied.")
+        return
+    end
+    local applied = 0
+    for i, e in ipairs(list) do
+        if type(e) == "table" and type(e.name) == "string" and e.name ~= ""
+            and type(e.count) == "number" and type(e.ms) == "number" then
+            local ok, err = pcall(net.limit, e.name, e.count, e.ms)
+            if ok then
+                applied = applied + 1
+            else
+                print(string.format("[phantomprotocol] note: event_limits #%d (%s) refused: %s",
+                    i, clean(e.name, 40), clean(tostring(err), 120)))
+            end
+        else
+            print(string.format("[phantomprotocol] note: event_limits #%d needs name, count and ms. Skipped.", i))
+        end
+    end
+    print(string.format("[phantomprotocol] %d of %d event limits set.", applied, #list))
+end
+
 -- Impossible travel ----------------------------------------------------------------
 -- Every poll_ms the server looks at where each player says they are. A
 -- jump bigger than their speed, a slack, and their ping allow is a flag.
@@ -747,6 +1029,7 @@ on("player_left", function(p)
         return
     end
     travel_state[p.id] = nil
+    buckets[p.id] = nil
     scores["guest:" .. p.id] = nil
     alerted["guest:" .. p.id] = nil
 end)
@@ -963,6 +1246,7 @@ local function joined(p)
         end
     end
     start_travel(p.id)
+    buckets[p.id] = nil
     if remember(p, ids, h, l4) then
         save("known", known)
     end
@@ -1566,6 +1850,7 @@ else
     set_timeout(1000, sweep)
     start_travel_poll()
     warn_thresholds()
+    apply_event_limits()
     check_webhooks()
     print("[phantomprotocol] Phantom Protocol v0.1.0 ready. "
         .. "Created by BlckPhantom. Log-only by default, "

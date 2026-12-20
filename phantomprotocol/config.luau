@@ -96,7 +96,11 @@ Config = {
     webhook_per_minute = 20,
 
     -- Event rate limits applied at start, using the
-    -- platform net.limit. Add your own sensitive events:
+    -- platform net.limit: each player may send the event at
+    -- most count times (1 to 1000) in ms milliseconds. Over
+    -- it, the event is dropped before any script hears it,
+    -- and Phantom Protocol flags event_flood (once a minute
+    -- per player and event). Add your own sensitive events:
     -- { name = "shop:buy", count = 3, ms = 10000 },
     event_limits = {
     },
