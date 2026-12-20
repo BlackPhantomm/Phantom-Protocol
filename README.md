@@ -18,8 +18,9 @@ Read this before you install it.
 - This is not a cheat detector. It cannot see aimbot,
   ESP/wallhack, overlays, menus, or client memory. No
   FasterMP resource can.
-- The server cannot read player health, so there is no
-  godmode check here. FasterMP has its own built-in
+- There is no godmode check here. Reading a player's
+  health only arrives with FasterMP build 197, and this
+  script doesn't use it. FasterMP has its own built-in
   godmode anticheat. Use that.
 - Position, weapon, and death are claims from the player's
   game. Travel checks catch implausible claims, like a
@@ -141,9 +142,9 @@ commit them.
 - `/protocol unban <player or hash>`
 - `/protocol bans`
 - `/protocol clear <player>` - clear score and flags.
+  This is the appeal path.
 - `/protocol webhooktest` - send a test message to your
   webhooks and show the result.
-  This is the appeal path.
 - `/protocolhelp`
 
 ## For other scripts
