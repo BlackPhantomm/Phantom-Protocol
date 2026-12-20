@@ -11,7 +11,7 @@ Config = {
     -- "log"   = save evidence, print to console (default)
     -- "alert" = log + tell online staff + webhook
     -- "kick"  = alert + kick, but only once the player's
-    --           score reaches kick_at_score below.
+    --           score reaches kick_at below.
     -- Nothing here ever auto-bans. Bans are staff only,
     -- with /protocol ban.
     checks = {
