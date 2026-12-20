@@ -18,10 +18,11 @@ Read this before you install it.
 - This is not a cheat detector. It cannot see aimbot,
   ESP/wallhack, overlays, menus, or client memory. No
   FasterMP resource can.
-- There is no godmode check here. Reading a player's
-  health only arrives with FasterMP build 197, and this
-  script doesn't use it. FasterMP has its own built-in
-  godmode anticheat. Use that.
+- There is no godmode check here. FasterMP build 197
+  lets server scripts read a player's health, armour and
+  maximum health, but this script doesn't use that.
+  FasterMP has its own built-in godmode anticheat.
+  Use that.
 - Position, weapon, and death are claims from the player's
   game. Travel checks catch implausible claims, like a
   teleport across the map. A careful cheater who moves
@@ -262,11 +263,15 @@ Created by BlckPhantom
 
 Mock-tested on stock Lua 5.4 with stand-in FasterMP
 functions: the join gate, ban and watch lists, impossible
-travel, the score, webhooks and the commands. It has not
-been run on Luau or on a real FasterMP server since this
-rewrite. Real travel flags, the join gate with a real
-player, and webhook delivery to Discord or Fluxer still
-need one human tester in game. If anything errors,
+travel, the score, webhooks and the commands. Also tested
+server-side on a private FasterMP build 197 bench
+(p11.202) on December 20, 2026: it loaded and restarted
+clean with zero errors, and `/protocolhelp`, `recent`,
+`bans`, `watchlist`, unknown-name refusals and
+`webhooktest` (webhooks off) all answered as expected.
+Real travel flags, the join gate with a real player,
+event flooding, and webhook delivery to Discord or Fluxer
+still need one human tester in game. If anything errors,
 screenshot the console or F9 and send it to BlckPhantom.
 
 ## License
