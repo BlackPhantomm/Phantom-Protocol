@@ -18,7 +18,12 @@ Config = {
         travel = "log",        -- impossible travel
         event_flood = "log",   -- net.limit drops
         reported = "log",      -- flags other scripts report
+        -- watchlist: "off" ignores it, "log" saves evidence, "alert"
+        -- also tells online staff. A watch never refuses a join.
         watchlist = "alert",   -- watched player joins
+        -- banlist: "off" ignores the list, "log" and "alert" let a
+        -- banned player in (evidence, and staff told for "alert"),
+        -- "kick" refuses them at the gate. Only "kick" enforces a ban.
         banlist = "kick",      -- banned player tries to join
     },
 
