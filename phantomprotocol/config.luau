@@ -69,17 +69,31 @@ Config = {
     -- Admins never get travel flags.
     exempt_admins = true,
 
-    -- Webhook alerts. Leave urls empty for none.
-    -- The server owner must also allow the host in
-    -- server.toml, or FasterMP refuses the request:
+    -- Webhook alerts to a Discord or Fluxer channel.
+    -- A webhook address is a secret: whoever has it can post
+    -- in your channel. Best is to keep it out of this file and
+    -- set it in server.toml, where scripts can read it but
+    -- players never can:
+    --   [convars]
+    --   protocol_discord_webhook = "https://..."
+    --   protocol_fluxer_webhook = "https://..."
+    -- Those win over the two lines below. The lines below are
+    -- fine on a private server, but never commit or share them.
+    -- The server owner must also allow the host of the address
+    -- (the part after https://) in server.toml, then restart
+    -- the server, or FasterMP refuses the request:
     --   [network]
-    --   allow = ["discord.com", "fluxer.gg"]
-    -- See the README. Webhooks never contain player keys.
+    --   allow = ["discord.com"]
+    -- Webhooks never contain player keys. Only checks set to
+    -- "alert" or "kick" send one, plus a kick by score, which
+    -- is always sent. /protocol webhooktest sends a test.
     webhook_destination = "none", -- none | discord | fluxer | both
     discord_webhook = "",
     fluxer_webhook = "",
     -- Most one webhook per player in this many seconds.
     webhook_cooldown_s = 300,
+    -- Most webhooks in all per minute. More are held back.
+    webhook_per_minute = 20,
 
     -- Event rate limits applied at start, using the
     -- platform net.limit. Add your own sensitive events:

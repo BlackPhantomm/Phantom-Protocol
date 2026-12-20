@@ -4,8 +4,8 @@
 -- Nothing here auto-bans. Bans are staff decisions.
 --
 -- Early build. The checks land piece by piece:
--- join gate, impossible travel with the score (this piece), webhook
--- alerts, and the rest of the event protection API for other scripts.
+-- join gate, impossible travel with the score, webhook alerts (this
+-- piece), and the rest of the event protection API for other scripts.
 -- Player keys are never printed, sent to clients, or put
 -- in webhooks. Staff see a short hash and the last 4 characters.
 
@@ -36,6 +36,7 @@ local HELP = {
     "/protocol watch <player> [reason], unwatch, watchlist",
     "/protocol flags <player>, score <player>, recent [count]",
     "/protocol clear <player> (clears score and flags)",
+    "/protocol webhooktest (sends a test to your webhooks)",
     "Settings are in phantomprotocol/config.luau.",
     "Restart after editing: restart phantomprotocol",
 }
@@ -297,6 +298,262 @@ local function alert_staff(text, except)
     end
 end
 
+-- Webhooks -----------------------------------------------------------------------
+-- Alerts can also go to a Discord or Fluxer channel (webhook_destination).
+-- The address of a webhook is a secret: it is never printed or saved, and
+-- a failure names only the host. Only a name, the short hash, the last 4
+-- characters and the detail go out. Never a key.
+
+local HOOKS = {
+    -- no_pings: send allowed_mentions with nothing allowed. Fluxer pings
+    -- nobody when it is left out, so it is left out there.
+    discord = { label = "Discord", convar = "protocol_discord_webhook", field = "discord_webhook", no_pings = true },
+    fluxer = { label = "Fluxer", convar = "protocol_fluxer_webhook", field = "fluxer_webhook", no_pings = false },
+}
+local HOOK_NAME = "Phantom Protocol"
+local WEBHOOK_MAX = 900         -- bytes of text, so even all "@" stays under 2000
+local WEBHOOK_BACKOFF = 300     -- seconds between printed failures of one webhook
+local WEBHOOK_TEST_WAIT = 10    -- seconds between two /protocol webhooktest
+
+local hook_sent = {}            -- when the recent webhooks went out, for the per-minute cap
+local hook_last = {}            -- per player: when a webhook last went out
+local hook_last_count = 0
+local hook_failed = {}          -- per hook: when a failure was last printed
+local hook_test_at = 0
+
+local function destinations()
+    local d = string.lower(tostring(cfg.webhook_destination or "none"))
+    if d == "discord" then
+        return { "discord" }
+    elseif d == "fluxer" then
+        return { "fluxer" }
+    elseif d == "both" then
+        return { "discord", "fluxer" }
+    end
+    return {}
+end
+
+-- The address of one hook and its host. Without one, nil and what is wrong.
+-- [convars] in server.toml win over config.luau.
+local function hook_target(name)
+    local def = HOOKS[name]
+    local url
+    if convar and convar.get then
+        local ok, v = pcall(convar.get, def.convar, "")
+        if ok and type(v) == "string" then
+            url = v
+        end
+    end
+    if url == nil or url == "" then
+        url = cfg[def.field]
+    end
+    if type(url) ~= "string" then
+        return nil, "no address set"
+    end
+    url = string.gsub(url, "^%s+", "")
+    url = string.gsub(url, "%s+$", "")
+    if url == "" then
+        return nil, "no address set (" .. def.convar .. " in [convars], or " .. def.field .. " in config.luau)"
+    end
+    local host = #url <= 1024 and not string.find(url, "[%s%c]") and string.match(url, "^https://([%w%.%-]+):?%d*/%S+$")
+    if not host then
+        return nil, "the address must be one https:// webhook address with no spaces"
+    end
+    return url, host
+end
+
+-- Error text with every address taken out, and the secret part of this
+-- hook's own as well. Only this ever reaches the console or a staff reply.
+local function scrub(text, url)
+    text = clean(text, 200)
+    text = string.gsub(text, "https?://%S+", "[address]")
+    if url then
+        local secrets = { string.match(url, "^https://[^/]+(/.+)$") or "", string.match(url, "([^/]+)/?$") or "" }
+        for _, secret in ipairs(secrets) do
+            if #secret >= 8 then
+                local a, b = string.find(text, secret, 1, true)
+                while a do
+                    text = string.sub(text, 1, a - 1) .. "[hidden]" .. string.sub(text, b + 1)
+                    a, b = string.find(text, secret, a + 8, true)
+                end
+            end
+        end
+    end
+    return text
+end
+
+-- What goes in a message: one line, no ping, and nothing that looks like a key.
+local function hook_text(text)
+    text = clean(text, WEBHOOK_MAX)
+    text = string.gsub(text, "key:%S+", "key:[hidden]")
+    text = string.gsub(text, "@", "@\u{200B}")
+    return text
+end
+
+-- The JSON body, or nil. The text is encoded on its own because an empty
+-- table would encode as {} and not [] for allowed_mentions.
+local function hook_body(def, text)
+    local function build(t)
+        local body = '{"content":' .. json.encode(t) .. ',"username":"' .. HOOK_NAME .. '"'
+        if def.no_pings then
+            body = body .. ',"allowed_mentions":{"parse":[]}'
+        end
+        return body .. "}"
+    end
+    local ok, body = pcall(build, text)
+    if ok then
+        return body
+    end
+    -- A cut off multi-byte character can fail to encode: send plain ASCII.
+    ok, body = pcall(build, (string.gsub(text, "[\128-\255]", "?")))
+    if ok then
+        return body
+    end
+    return nil
+end
+
+-- Sends `text` to one hook. done(ok, why) runs once, later for a request,
+-- at once when nothing could be sent. `why` never holds an address.
+local function send_one(name, text, done)
+    local def = HOOKS[name]
+    local url, host = hook_target(name)
+    if not url then
+        done(false, host)
+        return
+    end
+    if not (http and http.request and json and json.encode) then
+        done(false, "this server has no http.request or json (older FasterMP build?)")
+        return
+    end
+    local body = hook_body(def, text)
+    if not body then
+        done(false, "the message could not be turned into JSON")
+        return
+    end
+    local ok, err = pcall(http.request, {
+        url = url,
+        method = "POST",
+        headers = { ["Content-Type"] = "application/json" },
+        body = body,
+    }, function(status, _, _, why)
+        status = tonumber(status) or 0
+        if status >= 200 and status < 300 then
+            done(true, "status " .. status)
+        elseif status == 0 then
+            done(false, scrub(why or "no reply", url))
+        elseif status == 429 then
+            done(false, "rate limited by " .. host .. " (429)")
+        else
+            done(false, "answered " .. status)
+        end
+    end)
+    if not ok then
+        done(false, scrub(err, url))
+    end
+end
+
+-- Prints a failure, but not more than once in WEBHOOK_BACKOFF seconds per hook.
+local function hook_failure(name, why)
+    local t = os.time()
+    if hook_failed[name] and t - hook_failed[name] < WEBHOOK_BACKOFF then
+        return
+    end
+    hook_failed[name] = t
+    local def = HOOKS[name]
+    if not def then
+        print("[phantomprotocol] webhook " .. why .. ".")
+        return
+    end
+    local url, host = hook_target(name)
+    local line = string.format("[phantomprotocol] %s webhook not delivered: %s.", def.label, why)
+    if url and (string.find(why, "not allowed", 1, true) or string.find(why, "network off", 1, true)) then
+        line = line .. string.format(" The server owner must add %s to [network] allow in server.toml, "
+            .. "then restart the server.", host)
+    end
+    print(line)
+end
+
+-- At most webhook_per_minute messages a minute in all.
+local function under_cap()
+    local t = os.time()
+    local keep = {}
+    for _, s in ipairs(hook_sent) do
+        if t - s < 60 then
+            keep[#keep + 1] = s
+        end
+    end
+    hook_sent = keep
+    if #hook_sent >= math.floor(num(cfg.webhook_per_minute, 20)) then
+        return false
+    end
+    hook_sent[#hook_sent + 1] = t
+    return true
+end
+
+-- Sends `text` for the player `who` (the short hash, or "guest:<id>") to
+-- every destination in config. One per player per webhook_cooldown_s, except
+-- `force` (a kick is always sent). The per-minute cap holds for everything.
+-- Returns whether it was sent.
+local function webhook(who, text, force)
+    local list = destinations()
+    if #list == 0 then
+        return false
+    end
+    local t = os.time()
+    if not force and hook_last[who] and t - hook_last[who] < num(cfg.webhook_cooldown_s, 300) then
+        return false
+    end
+    if not under_cap() then
+        hook_failure("cap", "messages held back: more than webhook_per_minute in a minute")
+        return false
+    end
+    if hook_last_count > 2000 then
+        hook_last = {}
+        hook_last_count = 0
+    end
+    if not hook_last[who] then
+        hook_last_count = hook_last_count + 1
+    end
+    hook_last[who] = t
+    local msg = hook_text(text)
+    for _, name in ipairs(list) do
+        send_one(name, msg, function(ok, why)
+            if not ok then
+                hook_failure(name, why)
+            end
+        end)
+    end
+    return true
+end
+
+-- Said once at start: where webhooks go, or what is wrong with the setup.
+local function check_webhooks()
+    local d = string.lower(tostring(cfg.webhook_destination or "none"))
+    if d == "none" then
+        return
+    end
+    local list = destinations()
+    if #list == 0 then
+        print("[phantomprotocol] note: webhook_destination \"" .. clean(d, 20)
+            .. "\" is not none, discord, fluxer or both. No webhooks will be sent.")
+        return
+    end
+    if not (http and http.request and json and json.encode) then
+        print("[phantomprotocol] note: webhooks need http.request and json, and this server has not got them. "
+            .. "No webhooks will be sent.")
+        return
+    end
+    for _, name in ipairs(list) do
+        local url, host = hook_target(name)
+        if url then
+            print(string.format("[phantomprotocol] %s webhook is set (host %s). The server owner must allow that "
+                .. "host in [network] in server.toml. /protocol webhooktest checks it.", HOOKS[name].label, host))
+        else
+            print(string.format("[phantomprotocol] note: %s webhook: %s.", HOOKS[name].label, host))
+        end
+    end
+end
+
 -- Score ------------------------------------------------------------------------
 -- Each kind of flag adds its weight to its own part of a player's score.
 -- No part grows past cap_per_check, and the whole score fades by
@@ -405,12 +662,17 @@ local function add_flag(id, name, h, l4, check, detail)
             alerted[key] = true
             alert_staff(clean(string.format("Protocol: #%d %s (%s) score %d. %s",
                 id, clean(name, 32), h or "guest", round(total), detail), 190))
+            webhook(key, string.format("Protocol alert: #%d %s (%s ..%s) score %d. %s",
+                id, clean(name, 32), h or "guest", l4 or "-", round(total), clean(detail, 160)))
         end
     else
         alerted[key] = nil
     end
     if mode == "kick" and total >= kick_at then
         note("kick", name, h, l4, string.format("score %d reached %d", round(total), kick_at), true)
+        -- Always sent: an alert at the same moment must not hide the kick.
+        webhook(key, string.format("Protocol kick: #%d %s (%s ..%s) score %d reached %d. %s",
+            id, clean(name, 32), h or "guest", l4 or "-", round(total), round(kick_at), clean(detail, 160)), true)
         kick(id, cfg.kick_message or ("Kicked by Phantom Protocol. " .. CREDIT))
     end
 end
@@ -656,10 +918,14 @@ local function gate(p)
     local h, l4 = tag(ids)
     note("banlist", p.name, h, l4, "banned player tried to join: " .. clean(b.reason or "", 80))
     if mode == "kick" then
+        webhook(h, string.format("Banned player %s (%s ..%s) was refused at the gate. Reason: %s",
+            clean(p.name, 32), h, l4 or "-", clean(b.reason or "", 80)))
         return false, ban_text(b)
     end
     if mode == "alert" then
         alert_staff(string.format("Banned player %s (%s) is joining.", clean(p.name, 32), h or "guest"))
+        webhook(h, string.format("Banned player %s (%s ..%s) is joining. Reason: %s",
+            clean(p.name, 32), h, l4 or "-", clean(b.reason or "", 80)))
     end
     return nil
 end
@@ -690,6 +956,8 @@ local function joined(p)
         local b = banned_entry(ids)
         if b then
             note("banlist", p.name, h, l4, "banned player got past the gate, kicked")
+            webhook(h, string.format("Banned player %s (%s ..%s) got past the gate and was kicked. Reason: %s",
+                clean(p.name, 32), h, l4 or "-", clean(b.reason or "", 80)))
             kick(p.id, ban_text(b))
             return
         end
@@ -707,6 +975,8 @@ local function joined(p)
             if wm ~= "log" then
                 alert_staff(string.format("Watchlist: #%d %s (%s) joined. Reason: %s",
                     p.id, clean(p.name, 32), h or "guest", clean(w.reason or "", 80)), p.id)
+                webhook(h, string.format("Watchlist: #%d %s (%s ..%s) joined. Reason: %s",
+                    p.id, clean(p.name, 32), h, l4 or "-", clean(w.reason or "", 80)))
             end
         end
     end
@@ -1162,7 +1432,49 @@ local function cmd_clear(src, args)
     reply(src, string.format("Cleared the score and %d flags for %s (%s).", removed, who.name, who.h or "guest"))
 end
 
+-- Sends one test message to each webhook in config and tells the sender how
+-- each went. It skips the per-player cooldown and the per-minute cap, so it
+-- can't be used to flood: one test every WEBHOOK_TEST_WAIT seconds.
+local function cmd_webhooktest(src)
+    local list = destinations()
+    if #list == 0 then
+        reply(src, "Webhooks are off: set webhook_destination in config.luau (discord, fluxer or both).")
+        return
+    end
+    local t = os.time()
+    if t - hook_test_at < WEBHOOK_TEST_WAIT then
+        reply(src, "Wait a few seconds between webhook tests.")
+        return
+    end
+    hook_test_at = t
+    local waiting, lines = #list, {}
+    reply(src, "Sending a test message...")
+    for _, name in ipairs(list) do
+        local label = HOOKS[name].label
+        send_one(name, hook_text("Phantom Protocol webhook test. " .. CREDIT), function(ok, why)
+            if ok then
+                lines[#lines + 1] = string.format("%s webhook: sent (%s).", label, why)
+            else
+                local url, host = hook_target(name)
+                local line = string.format("%s webhook: NOT sent. %s.", label, why)
+                if url and (string.find(why, "not allowed", 1, true) or string.find(why, "network off", 1, true)) then
+                    line = line .. string.format(" The server owner must add %s to [network] allow in server.toml and restart.", host)
+                end
+                lines[#lines + 1] = clean(line, 300)
+            end
+            waiting = waiting - 1
+            if waiting == 0 then
+                for _, l in ipairs(lines) do
+                    -- The sender may have left while the request ran.
+                    pcall(reply, src, l)
+                end
+            end
+        end)
+    end
+end
+
 local SUBS = {
+    webhooktest = cmd_webhooktest,
     score = cmd_score,
     flags = cmd_flags,
     recent = cmd_recent,
@@ -1192,7 +1504,7 @@ register_command("protocol", function(source, args)
 end, {
     help = "Phantom Protocol staff commands",
     restricted = true,
-    usage = "/protocol <flags|score|recent|clear|ban|unban|bans|watch|unwatch|watchlist> ...",
+    usage = "/protocol <flags|score|recent|clear|ban|unban|bans|watch|unwatch|watchlist|webhooktest> ...",
     details = {
         "flags: a player's score and newest evidence",
         "score: a player's current score",
@@ -1204,8 +1516,10 @@ end, {
         "watch: alert staff when this player joins",
         "unwatch: take a player off the watchlist",
         "watchlist: who is watched",
+        "webhooktest: send a test message to your Discord/Fluxer webhooks",
     },
-    complete = { { "flags", "score", "recent", "clear", "ban", "unban", "bans", "watch", "unwatch", "watchlist" } },
+    complete = { { "flags", "score", "recent", "clear", "ban", "unban", "bans", "watch", "unwatch", "watchlist",
+        "webhooktest" } },
 })
 
 register_command("protocolhelp", function(source)
@@ -1232,6 +1546,8 @@ local function sweep()
         end
         if b then
             note("banlist", p.name, h, l4, "banned player was already online, kicked")
+            webhook(h, string.format("Banned player %s (%s ..%s) was already online and was kicked. Reason: %s",
+                clean(p.name, 32), h, l4 or "-", clean(b.reason or "", 80)))
             kick(p.id, ban_text(b))
         elseif remember(p, ids, h, l4) then
             changed = true
@@ -1250,6 +1566,7 @@ else
     set_timeout(1000, sweep)
     start_travel_poll()
     warn_thresholds()
+    check_webhooks()
     print("[phantomprotocol] Phantom Protocol v0.1.0 ready. "
         .. "Created by BlckPhantom. Log-only by default, "
         .. "nothing auto-bans. " .. #bans .. " bans, " .. #watch .. " watched.")

@@ -59,7 +59,10 @@ Read this before you install it.
   platform `net.limit`. Dropped events count as a weak
   flag, cooled down so one burst is one flag.
 - Alerts go to online staff and, if set up, a Discord or
-  Fluxer webhook. Webhooks are throttled per player.
+  Fluxer webhook (see Webhook setup). A webhook only goes
+  out for checks set to `alert` or `kick`, once per player
+  per `webhook_cooldown_s`, and at most `webhook_per_minute`
+  in all. A kick by score is always sent.
 
 ## Install
 
@@ -72,17 +75,57 @@ Read this before you install it.
 4. Leave every check on `log` until you have seen real
    flags on your server and tuned the thresholds.
 
-Webhook setup: put your webhook url in config, set
-`webhook_destination`, and allow the host in server.toml
-or FasterMP refuses the request:
+## Webhook setup
+
+Webhooks post alerts to a Discord or Fluxer channel. They
+are off until you set them up. Use a staff-only channel:
+messages carry player names, a short hash and the reason.
+
+1. Make a webhook in the channel's settings and copy its
+   address. Treat it like a password. Whoever has it can
+   post in your channel.
+2. Put it in `server.toml`, not in a file you share:
+
+```toml
+[convars]
+protocol_discord_webhook = "https://..."
+protocol_fluxer_webhook = "https://..."
+```
+
+   `config.luau` also has `discord_webhook` and
+   `fluxer_webhook` lines. The convars win when both are
+   set. Players never receive convars, but every server
+   resource can read them.
+3. Allow the host of the address (the part after
+   `https://`) in `server.toml`, or FasterMP refuses the
+   request:
 
 ```toml
 [network]
-allow = ["discord.com", "fluxer.gg"]
+allow = ["discord.com"]
 ```
 
-Restart the server after changing server.toml. Keep
-webhook urls and store.json private. Never commit them.
+4. Set `webhook_destination` in `config.luau` to `discord`,
+   `fluxer` or `both`.
+5. Restart the server (needed after editing server.toml),
+   then run `/protocol webhooktest`. It tells you for each
+   webhook whether the message went out, and if not, why
+   and which host to allow.
+
+What is sent: the player's name, short hash, last 4
+characters and a short reason. Never a key, and `@` is
+broken so a name can't ping anyone. The webhook address is
+never printed, logged or saved. A failure prints one line
+(at most once per 5 minutes per webhook) with the host.
+
+When: a score alert, a kick by score (always), a watched
+player joining, and a banned player refused at the gate or
+let in on `alert`. Checks on `log` send nothing. Limits are
+`webhook_cooldown_s` per player and `webhook_per_minute`
+in all.
+
+Keep webhook addresses and store.json private. Never
+commit them.
 
 ## Commands (admin)
 
@@ -98,6 +141,8 @@ webhook urls and store.json private. Never commit them.
 - `/protocol unban <player or hash>`
 - `/protocol bans`
 - `/protocol clear <player>` - clear score and flags.
+- `/protocol webhooktest` - send a test message to your
+  webhooks and show the result.
   This is the appeal path.
 - `/protocolhelp`
 
@@ -175,13 +220,14 @@ Created by BlckPhantom
 
 ## Testing
 
-Syntax-checked, mock-tested (travel, scoring, ban gate,
-event flood, commands), and loaded clean on a real
-private FasterMP build 196 server (banner, console
-commands, restart). Real travel flags, the join gate with
-a real player, and webhook delivery still need one human
-tester in game. If anything errors, screenshot the
-console or F9 and send it to BlckPhantom.
+Mock-tested on stock Lua 5.4 with stand-in FasterMP
+functions: the join gate, ban and watch lists, impossible
+travel, the score, webhooks and the commands. It has not
+been run on Luau or on a real FasterMP server since this
+rewrite. Real travel flags, the join gate with a real
+player, and webhook delivery to Discord or Fluxer still
+need one human tester in game. If anything errors,
+screenshot the console or F9 and send it to BlckPhantom.
 
 ## License
 
