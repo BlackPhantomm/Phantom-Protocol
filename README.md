@@ -45,7 +45,13 @@ Read this before you install it.
   On foot and driving have different speed limits, with
   slack and a ping allowance. Passengers, zone changes,
   join/respawn grace, admin movement, and script teleports
-  reported through `expect_teleport` are ignored.
+  reported through `expect_teleport` are ignored. Distance
+  is flat (x and y), so falling and climbing never flag.
+  Staff `/bring` and `/tp` send no signal a script can hear,
+  so a jump that ends within `staff_move_m` of an online
+  admin is taken as a staff move. Other resources that move
+  players (races, for one) must call `expect_teleport` first
+  or their moves will flag. Calibrate in log mode.
 - Banlist and watchlist are checked at the join gate
   (`player_connecting`), with a join-and-kick fallback.
   Watched players alert staff when they join.

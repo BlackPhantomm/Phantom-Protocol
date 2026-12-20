@@ -4,8 +4,8 @@
 -- Nothing here auto-bans. Bans are staff decisions.
 --
 -- Early build. The checks land piece by piece:
--- join gate (this piece), impossible travel, webhook alerts, and the
--- event protection API for other scripts.
+-- join gate, impossible travel with the score (this piece), webhook
+-- alerts, and the rest of the event protection API for other scripts.
 -- Player keys are never printed, sent to clients, or put
 -- in webhooks. Staff see a short hash and the last 4 characters.
 
@@ -34,6 +34,8 @@ local HELP = {
     "/protocol ban <player> [days] [reason]",
     "/protocol unban <player or hash>, /protocol bans",
     "/protocol watch <player> [reason], unwatch, watchlist",
+    "/protocol flags <player>, score <player>, recent [count]",
+    "/protocol clear <player> (clears score and flags)",
     "Settings are in phantomprotocol/config.luau.",
     "Restart after editing: restart phantomprotocol",
 }
@@ -50,6 +52,28 @@ local function clean(s, max)
         s = string.sub(s, 1, max)
     end
     return s
+end
+
+-- A config number, or `default` when it is missing or not a number.
+local function num(v, default)
+    v = tonumber(v)
+    if v == nil then
+        return default
+    end
+    return v
+end
+
+local function round(n)
+    return math.floor(n + 0.5)
+end
+
+-- Month-day and time of a saved moment, UTC.
+local function clock(t)
+    local ok, s = pcall(os.date, "!%m-%d %H:%M", t)
+    if ok and s then
+        return s
+    end
+    return tostring(t)
 end
 
 -- A short, not secret, 32 bit FNV-1a hash of a string. Staff see this
@@ -218,7 +242,7 @@ local last_note_count = 0
 -- Saves one evidence line and prints it. The same line for the same
 -- player is kept once a minute so a reconnect loop is one line, unless
 -- `force` (staff actions are always kept).
-local function note(check, name, h, l4, detail, force)
+local function note(check, name, h, l4, detail, force, score)
     local t = os.time()
     if not force and h then
         local k = h .. check
@@ -236,7 +260,8 @@ local function note(check, name, h, l4, detail, force)
     end
     name = clean(name, 32)
     detail = clean(detail, 160)
-    evidence[#evidence + 1] = { t = t, check = check, name = name, h = h, l4 = l4, detail = detail }
+    evidence[#evidence + 1] = { t = t, check = check, name = name, h = h, l4 = l4, detail = detail,
+        score = score and round(score) or nil }
     -- Old lines drop off: per player first, then overall.
     local cap = tonumber(cfg.max_flags_per_player) or 200
     if h then
@@ -270,6 +295,322 @@ local function alert_staff(text, except)
             notice(p.id, text)
         end
     end
+end
+
+-- Score ------------------------------------------------------------------------
+-- Each kind of flag adds its weight to its own part of a player's score.
+-- No part grows past cap_per_check, and the whole score fades by
+-- decay_per_hour. Scores are kept by the short hash, so they survive a
+-- reconnect and a restart. A guest's score lives only while they are on.
+
+local function limits()
+    local sc = cfg.score or {}
+    return num(sc.alert_at, 50), num(sc.kick_at, 100), num(sc.cap_per_check, 30), num(sc.decay_per_hour, 10)
+end
+
+local scores = load_list("scores")
+for k, s in pairs(scores) do
+    if type(s) ~= "table" or type(s.parts) ~= "table" then
+        scores[k] = nil
+    end
+end
+local alerted = {}
+
+local function total_of(s)
+    local n = 0
+    for _, v in pairs(s.parts) do
+        n = n + v
+    end
+    return n
+end
+
+-- Takes off what has faded since the score was last looked at, spread
+-- over the parts in proportion so each keeps its share.
+local function decay(s)
+    local _, _, _, per_hour = limits()
+    local t = os.time()
+    local lost = per_hour * (t - (s.t or t)) / 3600
+    s.t = t
+    if lost <= 0 then
+        return
+    end
+    local total = total_of(s)
+    if total <= 0 then
+        return
+    end
+    local left = total - lost
+    if left <= 0 then
+        s.parts = {}
+        return
+    end
+    local f = left / total
+    for k, v in pairs(s.parts) do
+        s.parts[k] = v * f
+    end
+end
+
+local function current_score(key)
+    local s = scores[key]
+    if not s then
+        return 0
+    end
+    decay(s)
+    return total_of(s)
+end
+
+-- Saves the scores that are still above nothing. Guests are not saved.
+local function save_scores()
+    local out = {}
+    for k, s in pairs(scores) do
+        if string.sub(k, 1, 6) ~= "guest:" then
+            decay(s)
+            if total_of(s) >= 0.5 then
+                out[k] = s
+            else
+                scores[k] = nil
+            end
+        end
+    end
+    save("scores", out)
+end
+
+-- One flag: evidence, score, and what the check's mode does with it.
+-- log = evidence only. alert = also tells staff once the score reaches
+-- alert_at. kick = also kicks at kick_at. Nothing here bans.
+local function add_flag(id, name, h, l4, check, detail)
+    local mode = checks[check] or "log"
+    if mode == "off" then
+        return
+    end
+    local alert_at, kick_at, cap = limits()
+    local key = h or ("guest:" .. id)
+    local s = scores[key]
+    if not s then
+        s = { parts = {}, t = os.time() }
+        scores[key] = s
+    end
+    s.name = clean(name, 32)
+    s.l4 = l4
+    decay(s)
+    local weight = num(cfg.weights and cfg.weights[check], 0)
+    s.parts[check] = math.min(cap, (s.parts[check] or 0) + weight)
+    local total = total_of(s)
+    note(check, name, h, l4, string.format("%s [score %d]", detail, round(total)), true, total)
+    save_scores()
+    if mode == "log" then
+        return
+    end
+    if total >= alert_at then
+        if not alerted[key] then
+            alerted[key] = true
+            alert_staff(clean(string.format("Protocol: #%d %s (%s) score %d. %s",
+                id, clean(name, 32), h or "guest", round(total), detail), 190))
+        end
+    else
+        alerted[key] = nil
+    end
+    if mode == "kick" and total >= kick_at then
+        note("kick", name, h, l4, string.format("score %d reached %d", round(total), kick_at), true)
+        kick(id, cfg.kick_message or ("Kicked by Phantom Protocol. " .. CREDIT))
+    end
+end
+
+-- Said once at start when a setting can never do what it says: even every
+-- scored check at its cap would stay under the alert or kick score.
+local function warn_thresholds()
+    local alert_at, kick_at, cap = limits()
+    local kinds, wants_alert, wants_kick = 0, false, false
+    for _, name in ipairs({ "travel", "event_flood", "reported" }) do
+        local mode = checks[name] or "log"
+        if mode ~= "off" and num(cfg.weights and cfg.weights[name], 0) > 0 then
+            kinds = kinds + 1
+        end
+        if mode == "alert" or mode == "kick" then
+            wants_alert = true
+        end
+        if mode == "kick" then
+            wants_kick = true
+        end
+    end
+    local most = cap * kinds
+    if wants_kick and most < kick_at then
+        print(string.format("[phantomprotocol] note: kick mode can't fire. All scored checks at their cap total %d, "
+            .. "under kick_at %d. Raise cap_per_check or lower kick_at in config.luau.", round(most), round(kick_at)))
+    end
+    if wants_alert and most < alert_at then
+        print(string.format("[phantomprotocol] note: staff alerts can't fire. All scored checks at their cap total %d, "
+            .. "under alert_at %d. Raise cap_per_check or lower alert_at in config.luau.", round(most), round(alert_at)))
+    end
+end
+
+-- Impossible travel ----------------------------------------------------------------
+-- Every poll_ms the server looks at where each player says they are. A
+-- jump bigger than their speed, a slack, and their ping allow is a flag.
+-- Position is the player's own claim, so this catches a teleport across
+-- the map, not a careful cheater who moves slowly. Distance is flat
+-- (x and y), so falling and climbing never flag.
+
+local travel_state = {}
+local travel_errors = 0
+
+-- A fresh player is left alone for join_s while their game settles.
+local function start_travel(id)
+    local g = cfg.grace or {}
+    travel_state[id] = { grace_until = now() + num(g.join_s, 15) }
+end
+
+local function state_of(id)
+    local st = travel_state[id]
+    if not st then
+        st = {}
+        travel_state[id] = st
+    end
+    return st
+end
+
+-- A script that is about to move a player calls this first, so the jump
+-- is not a flag. Other resources reach it as call("phantomprotocol",
+-- "expect_teleport", id, seconds).
+local function expect_teleport(id, seconds)
+    if type(id) ~= "number" then
+        return false
+    end
+    state_of(id).tp_until = now() + math.min(60, math.max(1, num(seconds, 10)))
+    return true
+end
+provide("expect_teleport", expect_teleport)
+
+on("player_left", function(p)
+    if type(p) ~= "table" then
+        return
+    end
+    travel_state[p.id] = nil
+    scores["guest:" .. p.id] = nil
+    alerted["guest:" .. p.id] = nil
+end)
+
+-- A player who is down is not checked: their game moves them when they
+-- come back, and the respawn grace covers that.
+on("player_died", function(p)
+    if type(p) == "table" then
+        state_of(p.id).dead = true
+    end
+end)
+
+on("player_respawned", function(p)
+    if type(p) ~= "table" then
+        return
+    end
+    local g = cfg.grace or {}
+    local st = state_of(p.id)
+    st.dead = false
+    st.grace_until = now() + num(g.respawn_s, 10)
+end)
+
+-- Staff /bring and /tp move a player without any event a script can hear.
+-- A jump that ends next to an online admin is taken as one of those.
+local function near_admin(list, id, x, y, radius)
+    if radius <= 0 then
+        return false
+    end
+    for _, q in ipairs(list) do
+        local pos = q.pos
+        if q.id ~= id and type(pos) == "table" and type(pos.x) == "number" and type(pos.y) == "number"
+            and is_admin(q.id) then
+            local dx, dy = pos.x - x, pos.y - y
+            if math.sqrt(dx * dx + dy * dy) <= radius then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function poll()
+    if cfg.enabled == false then
+        return
+    end
+    local tr = cfg.travel or {}
+    local g = cfg.grace or {}
+    local foot = num(tr.foot_mps, 15)
+    local drive = num(tr.driver_mps, 90)
+    local slack = num(tr.slack_m, 50)
+    local min_flag = num(tr.min_flag_m, 120)
+    local cooldown = num(tr.flag_cooldown_s, 10)
+    local staff_m = num(tr.staff_move_m, 60)
+    local zone_s = num(g.zone_s, 10)
+    local skip_admins = cfg.exempt_admins ~= false
+    local t = now()
+    local list = players() or {}
+    for _, p in ipairs(list) do
+        local st = travel_state[p.id]
+        if not st then
+            st = { grace_until = t + num(g.join_s, 15) }
+            travel_state[p.id] = st
+        end
+        local pos = p.pos
+        if type(pos) == "table" and type(pos.x) == "number" and type(pos.y) == "number" then
+            local x, y = pos.x, pos.y
+            local in_car = type(p.car) == "table"
+            local driver = in_car and p.car.driver == true
+            if st.zone ~= nil and p.zone ~= st.zone then
+                st.zone_until = t + zone_s
+            end
+            st.zone = p.zone
+            local skip = st.dead == true
+                or t < (st.grace_until or 0)
+                or t < (st.tp_until or 0)
+                or t < (st.zone_until or 0)
+                or (in_car and not driver)
+                or (skip_admins and is_admin(p.id))
+            local dt = t - (st.t or t)
+            if skip or st.x == nil or dt <= 0 or dt > 3 then
+                -- Nothing to compare: start again from here.
+                st.x, st.y, st.t, st.changed_at, st.driver = x, y, t, t, driver
+            else
+                local dx, dy = x - st.x, y - st.y
+                local dist = math.sqrt(dx * dx + dy * dy)
+                if dist < 0.5 then
+                    st.t = t
+                    st.driver = driver
+                else
+                    -- A player who stood still a while may have just not been
+                    -- heard from, so the time allowed reaches back to when
+                    -- they last moved, up to 5 seconds.
+                    local span = math.max(dt, math.min(5, t - (st.changed_at or t)))
+                    local fast = driver or st.driver == true
+                    local speed = fast and drive or foot
+                    local allowed = speed * (span + (tonumber(p.ping) or 0) / 1000) + slack
+                    if dist > allowed and dist >= min_flag and t - (st.last_flag or -1e9) >= cooldown
+                        and not near_admin(list, p.id, x, y, staff_m) then
+                        st.last_flag = t
+                        local h, l4 = tag(identity(p))
+                        add_flag(p.id, p.name, h, l4, "travel", string.format(
+                            "%d m in %.1f s %s (allowed %d m), ping %s, zone %s, from %d,%d to %d,%d",
+                            round(dist), span, fast and "driving" or "on foot", round(allowed),
+                            p.ping and tostring(p.ping) or "?", tostring(p.zone or "?"),
+                            round(st.x), round(st.y), round(x), round(y)))
+                    end
+                    st.x, st.y, st.t, st.changed_at, st.driver = x, y, t, t, driver
+                end
+            end
+        end
+    end
+end
+
+local function start_travel_poll()
+    if (checks.travel or "log") == "off" then
+        return
+    end
+    set_interval(math.max(250, num(cfg.poll_ms, 1000)), function()
+        local ok, err = pcall(poll)
+        if not ok then
+            travel_errors = travel_errors + 1
+            if travel_errors == 1 or travel_errors % 60 == 0 then
+                print("[phantomprotocol] travel check error (" .. travel_errors .. "): " .. tostring(err))
+            end
+        end
+    end)
 end
 
 -- Known players ---------------------------------------------------------------
@@ -353,6 +694,7 @@ local function joined(p)
             return
         end
     end
+    start_travel(p.id)
     if remember(p, ids, h, l4) then
         save("known", known)
     end
@@ -452,26 +794,36 @@ local function say_many(src, many)
     reply(src, "Several match: " .. table.concat(parts, ", ") .. ". Use the id or the hash.")
 end
 
--- Finds a player to act on: online first, then recently seen.
-local function resolve(src, arg)
-    local who, many = match(arg, online_pool())
-    if who then
-        return who
+-- Finds a player to act on: online first, then recently seen, then
+-- (when `extra` gives a pool) anyone else the extra pool knows.
+local function resolve(src, arg, extra)
+    local pools = { online_pool, function() return list_pool(known) end }
+    if extra then
+        pools[#pools + 1] = extra
     end
-    if many then
-        say_many(src, many)
-        return nil
+    for _, make in ipairs(pools) do
+        local who, many = match(arg, make())
+        if who then
+            return who
+        end
+        if many then
+            say_many(src, many)
+            return nil
+        end
     end
-    who, many = match(arg, list_pool(known))
-    if who then
-        return who
-    end
-    if many then
-        say_many(src, many)
-    else
-        reply(src, "No player matches \"" .. clean(arg, 32) .. "\".")
-    end
+    reply(src, "No player matches \"" .. clean(arg, 32) .. "\".")
     return nil
+end
+
+-- Everyone who has a saved score, for the commands that read scores.
+local function score_pool()
+    local pool = {}
+    for k, s in pairs(scores) do
+        if string.sub(k, 1, 6) ~= "guest:" then
+            pool[#pool + 1] = { name = clean(s.name or "?", 32), ids = {}, h = k, l4 = s.l4 }
+        end
+    end
+    return pool
 end
 
 -- Finds an entry in a saved list (bans or watch).
@@ -674,7 +1026,147 @@ local function cmd_watchlist(src)
     end
 end
 
+-- Flags and score. These checks come from the player's own claims, so
+-- staff read them as evidence, not proof.
+local FLAG_CHECKS = { travel = true, event_flood = true, reported = true, watchlist = true, banlist = true }
+
+local function key_of(who)
+    if who.h then
+        return who.h
+    end
+    if who.id then
+        return "guest:" .. who.id
+    end
+    return nil
+end
+
+local function parts_text(s)
+    local out = {}
+    for k, v in pairs(s.parts) do
+        if v >= 0.5 then
+            out[#out + 1] = string.format("%s %d", k, round(v))
+        end
+    end
+    table.sort(out)
+    if #out == 0 then
+        return "none"
+    end
+    return table.concat(out, ", ")
+end
+
+local function cmd_score(src, args)
+    if not args[2] then
+        reply(src, "Usage: /protocol score <player>")
+        return
+    end
+    local who = resolve(src, args[2], score_pool)
+    if not who then
+        return
+    end
+    local key = key_of(who)
+    local total = key and current_score(key) or 0
+    local s = key and scores[key] or nil
+    local alert_at, kick_at = limits()
+    reply(src, string.format("%s (%s): score %d (%s). Alert at %d, kick at %d.", who.name, who.h or "guest",
+        round(total), s and parts_text(s) or "none", round(alert_at), round(kick_at)))
+end
+
+local function cmd_flags(src, args)
+    if not args[2] then
+        reply(src, "Usage: /protocol flags <player>")
+        return
+    end
+    local who = resolve(src, args[2], score_pool)
+    if not who then
+        return
+    end
+    local key = key_of(who)
+    local total = key and current_score(key) or 0
+    local s = key and scores[key] or nil
+    reply(src, string.format("%s (%s ..%s): score %d (%s).", who.name, who.h or "guest", who.l4 or "-",
+        round(total), s and parts_text(s) or "none"))
+    if not who.h then
+        reply(src, "Guests have no saved evidence. See /protocol recent.")
+        return
+    end
+    local shown = 0
+    for i = #evidence, 1, -1 do
+        if shown >= 8 then
+            break
+        end
+        local e = evidence[i]
+        if e.h == who.h then
+            reply(src, clean(clock(e.t) .. " " .. e.check .. " " .. (e.detail or ""), 190))
+            shown = shown + 1
+        end
+    end
+    if shown == 0 then
+        reply(src, "No evidence lines.")
+    end
+end
+
+local function cmd_recent(src, args)
+    local n = math.floor(num(args[2], 10))
+    if n ~= n or n < 1 then
+        n = 1
+    end
+    if n > 25 then
+        n = 25
+    end
+    if #evidence == 0 then
+        reply(src, "No evidence saved yet.")
+        return
+    end
+    reply(src, string.format("Newest %d of %d evidence lines (UTC):", math.min(n, #evidence), #evidence))
+    local shown = 0
+    for i = #evidence, 1, -1 do
+        if shown >= n then
+            break
+        end
+        local e = evidence[i]
+        reply(src, clean(string.format("%s %s %s (%s) %s", clock(e.t), e.check, e.name or "?", e.h or "guest",
+            e.detail or ""), 190))
+        shown = shown + 1
+    end
+end
+
+-- The appeal path: clears a player's score and their flags. Staff actions
+-- (bans, watches, this clear) stay in the evidence as the record.
+local function cmd_clear(src, args)
+    if not args[2] then
+        reply(src, "Usage: /protocol clear <player>")
+        return
+    end
+    local who = resolve(src, args[2], score_pool)
+    if not who then
+        return
+    end
+    local key = key_of(who)
+    if key then
+        scores[key] = nil
+        alerted[key] = nil
+    end
+    local removed = 0
+    if who.h then
+        for i = #evidence, 1, -1 do
+            local e = evidence[i]
+            if e.h == who.h and FLAG_CHECKS[e.check] then
+                table.remove(evidence, i)
+                removed = removed + 1
+            end
+        end
+        save("evidence", evidence)
+    end
+    save_scores()
+    note("clear", who.name, who.h, who.l4, string.format("by %s, %d flags removed", actor(src), removed), true)
+    reply(src, string.format("Cleared the score and %d flags for %s (%s).", removed, who.name, who.h or "guest"))
+end
+
 local SUBS = {
+    score = cmd_score,
+    flags = cmd_flags,
+    recent = cmd_recent,
+    clear = cmd_clear,
     ban = cmd_ban,
     unban = cmd_unban,
     bans = cmd_bans,
@@ -700,8 +1192,12 @@ register_command("protocol", function(source, args)
 end, {
     help = "Phantom Protocol staff commands",
     restricted = true,
-    usage = "/protocol <ban|unban|bans|watch|unwatch|watchlist> ...",
+    usage = "/protocol <flags|score|recent|clear|ban|unban|bans|watch|unwatch|watchlist> ...",
     details = {
+        "flags: a player's score and newest evidence",
+        "score: a player's current score",
+        "recent: newest evidence lines, everyone",
+        "clear: clear a player's score and flags (appeal)",
         "ban: player id, hash or name, then optional days, then a reason",
         "unban: a player's name or hash from /protocol bans",
         "bans: the active ban list",
@@ -709,7 +1205,7 @@ end, {
         "unwatch: take a player off the watchlist",
         "watchlist: who is watched",
     },
-    complete = { { "ban", "unban", "bans", "watch", "unwatch", "watchlist" } },
+    complete = { { "flags", "score", "recent", "clear", "ban", "unban", "bans", "watch", "unwatch", "watchlist" } },
 })
 
 register_command("protocolhelp", function(source)
@@ -752,6 +1248,8 @@ if cfg.enabled == false then
 else
     prune_bans()
     set_timeout(1000, sweep)
+    start_travel_poll()
+    warn_thresholds()
     print("[phantomprotocol] Phantom Protocol v0.1.0 ready. "
         .. "Created by BlckPhantom. Log-only by default, "
         .. "nothing auto-bans. " .. #bans .. " bans, " .. #watch .. " watched.")

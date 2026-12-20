@@ -54,6 +54,11 @@ Config = {
         slack_m = 50,          -- extra metres allowed every check
         min_flag_m = 120,      -- never flag a jump shorter than this
         flag_cooldown_s = 10,  -- seconds between travel flags
+        -- Staff /bring and /tp move a player without a signal a script
+        -- can hear. A jump that ends within this many metres of an
+        -- online admin is taken as a staff move and not flagged.
+        -- 0 turns this off.
+        staff_move_m = 60,
     },
     -- Seconds travel checks stay quiet after these moments.
     grace = {
