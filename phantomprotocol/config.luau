@@ -34,7 +34,7 @@ Config = {
         alert_at = 50,         -- webhook/staff alert at this score
         kick_at = 100,         -- kick mode kicks at this score
         decay_per_hour = 10,   -- score points lost per hour
-        cap_per_check = 30,    -- most one check can add
+        cap_per_check = 40,    -- most one check can add
     },
     -- How much each kind of flag adds before the cap.
     weights = {

@@ -3,9 +3,9 @@
 -- Server only, no client script. Log-only by default.
 -- Nothing here auto-bans. Bans are staff decisions.
 --
--- Early build. The checks land piece by piece:
--- join gate, impossible travel with the score, webhook alerts, and
--- the event protection API for other scripts (this piece).
+-- Version 0.1.0: the join gate with ban and watch lists, impossible
+-- travel with the score, webhook alerts, and the event protection API
+-- for other scripts.
 -- Player keys are never printed, sent to clients, or put
 -- in webhooks. Staff see a short hash and the last 4 characters.
 
